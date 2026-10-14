@@ -197,18 +197,29 @@ async function applyProjectsCoId(page, item, profile, coverLetter, log) {
   // 5. Solve Captcha via Vision AI with Clue Text
   const capImg = await page.$('#captcha, img[src*="captcha"]');
   if (capImg) {
-    const clueText = await page.$eval('#captcha_text', el => el.innerText.trim()).catch(() => '');
+    let clueText = await page.$eval('#captcha_text', el => el.innerText.trim()).catch(() => '');
     log(`[Projects.co.id] Captcha image detected. Site clue: "${clueText}". Capturing screenshot...`);
     
     const screenshotBuf = await capImg.screenshot();
     const base64 = screenshotBuf.toString('base64');
     
-    const captchaPrompt = `Ini adalah gambar captcha dari Projects.co.id dengan petunjuk: "Tulis nama ${clueText} ini".
-Tolong baca dan pecahkan teks captcha pada gambar tersebut berdasarkan petunjuk di atas. 
-Balas HANYA kata/teks captcha persisnya (lowercase/sesuai yang terbaca), tanpa tanda kutip, tanpa penjelasan lain.`;
+    // Wait briefly for Projects.co.id async captcha text AJAX if still empty
+    if (!clueText) {
+      await page.waitForFunction(() => {
+        const el = document.querySelector('#captcha_text');
+        return el && el.innerText.trim().length > 0;
+      }, { timeout: 3000 }).catch(() => {});
+      clueText = await page.$eval('#captcha_text', el => el.innerText.trim()).catch(() => '');
+      if (clueText) log(`[Projects.co.id] Updated site clue after wait: "${clueText}"`);
+    }
 
-    const solvedCaptcha = await solveCaptchaWithVision(base64, captchaPrompt);
-    const cleaned = solvedCaptcha.replace(/[^a-zA-Z0-9 ]/g, '').trim();
+    const cluePrompt = clueText ? `Tulis nama ${clueText} yang ada pada gambar` : 'Transkripsi kata atau teks pada gambar';
+    const solvedCaptcha = await solveCaptchaWithVision(base64, cluePrompt);
+    let cleaned = solvedCaptcha.replace(/[^a-zA-Z0-9 ]/g, '').trim().toLowerCase();
+    const words = cleaned.split(/\s+/).filter(Boolean);
+    if (words.length > 1) {
+      cleaned = words[words.length - 1];
+    }
     
     log(`[Projects.co.id] Captcha solved by AI: "${cleaned}"`);
     const capInput = await page.$('#bid__captcha');
