@@ -21,30 +21,73 @@ function getAIConfig() {
   };
 }
 
+/**
+ * Universal chat completion helper with SSE streaming.
+ * Handles models with reasoning/thinking deltas (e.g. Antigravity) that omit content in non-streaming mode.
+ */
+async function callChatCompletion(config, payload, timeoutMs = 30000) {
+  const endpoint = `${config.host}/chat/completions`;
+  const response = await fetch(endpoint, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'Authorization': `Bearer ${config.apiKey}`
+    },
+    body: JSON.stringify({
+      ...payload,
+      stream: true
+    }),
+    signal: AbortSignal.timeout(timeoutMs)
+  });
+
+  if (!response.ok) {
+    const errorText = await response.text();
+    let parsedError;
+    try { parsedError = JSON.parse(errorText); } catch (e) {}
+    throw new Error(parsedError?.error?.message || parsedError?.message || errorText || `HTTP ${response.status}`);
+  }
+
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let fullContent = '';
+  let fullReasoning = '';
+
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    const chunk = decoder.decode(value, { stream: true });
+    const lines = chunk.split('\n');
+    for (const rawLine of lines) {
+      const line = rawLine.trim();
+      if (!line || !line.startsWith('data:')) continue;
+      if (line === 'data: [DONE]') continue;
+      try {
+        const parsed = JSON.parse(line.slice(5).trim());
+        const delta = parsed.choices?.[0]?.delta;
+        if (delta?.content) fullContent += delta.content;
+        if (delta?.reasoning_content) fullReasoning += delta.reasoning_content;
+      } catch (err) {}
+    }
+  }
+
+  return fullContent.trim() || fullReasoning.trim();
+}
+
 async function testAIConnection(configOverride = null) {
   const config = configOverride || getAIConfig();
   if (!config.apiKey) {
     throw new Error('API Key belum diisi pada menu Settings.');
   }
 
-  const endpoint = `${config.host}/chat/completions`;
-  const headers = {
-    'Content-Type': 'application/json',
-    'Authorization': `Bearer ${config.apiKey}`
-  };
-
   const testModel = config.modelProposal || config.modelFilter || 'ag/gemini-3.7-flash-high';
 
-  const response = await axios.post(endpoint, {
+  const output = await callChatCompletion(config, {
     model: testModel,
     messages: [{ role: 'user', content: 'Say "AI Connected Successfully" in 4 words.' }],
     max_tokens: 30
-  }, {
-    headers,
-    timeout: 15000
-  });
+  }, 15000);
 
-  return response.data?.choices?.[0]?.message?.content?.trim() || 'Connected';
+  return output || 'Connected';
 }
 
 async function fetchAvailableModels(configOverride = null) {
@@ -104,19 +147,11 @@ KEMBALIKAN OUTPUT DALAM FORMAT JSON VALID SAJA (TANPA PENJELASAN LAIN DI LUAR JS
 }`;
 
   try {
-    const res = await axios.post(`${config.host}/chat/completions`, {
+    const content = await callChatCompletion(config, {
       model: config.modelFilter,
-      stream: false,
       messages: [{ role: 'user', content: prompt }]
-    }, {
-      headers: {
-        'Authorization': `Bearer ${config.apiKey}`,
-        'Content-Type': 'application/json'
-      },
-      timeout: 25000
-    });
+    }, 25000);
 
-    const content = res.data?.choices?.[0]?.message?.content?.trim() || '{}';
     const jsonMatch = content.match(/\{[\s\S]*\}/);
     if (jsonMatch) {
       const parsed = JSON.parse(jsonMatch[0]);
@@ -129,7 +164,7 @@ KEMBALIKAN OUTPUT DALAM FORMAT JSON VALID SAJA (TANPA PENJELASAN LAIN DI LUAR JS
 
     return { match: false, category: 'Parse Error', reason: 'Gagal parse JSON hasil AI' };
   } catch (err) {
-    console.error('Error classifying project for autobid:', err.response?.data || err.message);
+    console.error('Error classifying project for autobid:', err.message);
     return { match: false, category: 'AI Error', reason: err.message };
   }
 }
@@ -168,22 +203,15 @@ Format Output:
 Hanya kembalikan teks proposal siap kirim (tanpa pembuka basa-basi seperti "Berikut proposal saya..."). Tunjukkan pemahaman teknis atas problem klien.`;
 
   try {
-    const res = await axios.post(`${config.host}/chat/completions`, {
+    const text = await callChatCompletion(config, {
       model: config.modelProposal,
-      stream: false,
       messages: [{ role: 'user', content: prompt }]
-    }, {
-      headers: {
-        'Authorization': `Bearer ${config.apiKey}`,
-        'Content-Type': 'application/json'
-      },
-      timeout: 30000
-    });
+    }, 30000);
 
-    return res.data?.choices?.[0]?.message?.content?.trim() || '';
+    return text;
   } catch (err) {
-    console.error('Error generating cover letter:', err.response?.data || err.message);
-    throw new Error(err.response?.data?.error?.message || err.message);
+    console.error('Error generating cover letter:', err.message);
+    throw new Error(err.message);
   }
 }
 
@@ -198,9 +226,8 @@ Instruction: ${instruction}
 Respond ONLY with the solution string/number, nothing else.`;
 
   try {
-    const res = await axios.post(`${config.host}/chat/completions`, {
+    const text = await callChatCompletion(config, {
       model: config.modelVision,
-      stream: false,
       messages: [
         {
           role: 'user',
@@ -215,18 +242,12 @@ Respond ONLY with the solution string/number, nothing else.`;
           ]
         }
       ]
-    }, {
-      headers: {
-        'Authorization': `Bearer ${config.apiKey}`,
-        'Content-Type': 'application/json'
-      },
-      timeout: 30000
-    });
+    }, 30000);
 
-    return res.data?.choices?.[0]?.message?.content?.trim() || '';
+    return text;
   } catch (err) {
-    console.error('Error solving captcha with vision:', err.response?.data || err.message);
-    throw new Error(err.response?.data?.error?.message || err.message);
+    console.error('Error solving captcha with vision:', err.message);
+    throw new Error(err.message);
   }
 }
 
@@ -244,19 +265,11 @@ Berikan skor kecocokan 0-100 dan alasan 1 kalimat.
 Format JSON: {"score": 85, "reason": "Keahlian React dan Node.js sangat cocok dengan kebutuhan proyek"}`;
 
   try {
-    const res = await axios.post(`${config.host}/chat/completions`, {
+    const content = await callChatCompletion(config, {
       model: config.modelFilter,
-      stream: false,
       messages: [{ role: 'user', content: prompt }]
-    }, {
-      headers: {
-        'Authorization': `Bearer ${config.apiKey}`,
-        'Content-Type': 'application/json'
-      },
-      timeout: 20000
-    });
+    }, 20000);
 
-    const content = res.data?.choices?.[0]?.message?.content?.trim() || '{}';
     const jsonMatch = content.match(/\{[\s\S]*\}/);
     if (jsonMatch) {
       return JSON.parse(jsonMatch[0]);
@@ -269,6 +282,7 @@ Format JSON: {"score": 85, "reason": "Keahlian React dan Node.js sangat cocok de
 
 module.exports = {
   getAIConfig,
+  callChatCompletion,
   testAIConnection,
   fetchAvailableModels,
   classifyProjectForAutoBid,
