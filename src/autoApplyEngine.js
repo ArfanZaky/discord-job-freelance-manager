@@ -194,78 +194,142 @@ async function applyProjectsCoId(page, item, profile, coverLetter, log) {
   
   log(`[Projects.co.id] Injected AI proposal into Summernote editor (${cleanCoverLetter.length} chars).`);
 
-  // 5. Solve Captcha via Vision AI with Clue Text
-  const capImg = await page.$('#captcha, img[src*="captcha"]');
-  if (capImg) {
-    let clueText = await page.$eval('#captcha_text', el => el.innerText.trim()).catch(() => '');
-    log(`[Projects.co.id] Captcha image detected. Site clue: "${clueText}". Capturing screenshot...`);
-    
-    const screenshotBuf = await capImg.screenshot();
-    const base64 = screenshotBuf.toString('base64');
-    
-    // Wait briefly for Projects.co.id async captcha text AJAX if still empty
-    if (!clueText) {
-      await page.waitForFunction(() => {
-        const el = document.querySelector('#captcha_text');
-        return el && el.innerText.trim().length > 0;
-      }, { timeout: 3000 }).catch(() => {});
-      clueText = await page.$eval('#captcha_text', el => el.innerText.trim()).catch(() => '');
-      if (clueText) log(`[Projects.co.id] Updated site clue after wait: "${clueText}"`);
-    }
-
-    const cluePrompt = clueText ? `Tulis nama ${clueText} yang ada pada gambar` : 'Transkripsi kata atau teks pada gambar';
-    const solvedCaptcha = await solveCaptchaWithVision(base64, cluePrompt);
-    let cleaned = solvedCaptcha.replace(/[^a-zA-Z0-9 ]/g, '').trim().toLowerCase();
-    const words = cleaned.split(/\s+/).filter(Boolean);
-    if (words.length > 1) {
-      cleaned = words[words.length - 1];
-    }
-    
-    log(`[Projects.co.id] Captcha solved by AI: "${cleaned}"`);
-    const capInput = await page.$('#bid__captcha');
-    if (capInput) {
-      await capInput.click();
-      await capInput.fill(cleaned);
-      await capInput.dispatchEvent('change');
-    }
-  }
-
   // Handle confirmation dialogs
   page.on('dialog', async dialog => {
     log(`[Projects.co.id] Dialog popped up: ${dialog.message()}`);
     await dialog.accept();
   });
 
-  // 6. Submit the Bid
-  const submitBtn = await page.$('#place_new_bid');
-  if (submitBtn) {
-    log(`[Projects.co.id] Submitting proposal via #place_new_bid...`);
-    
+  // 5. Submit with Captcha Solver & Retry Loop (up to 5 attempts)
+  // ponytail: capped at 5 in-page retries; upgrade to external anti-captcha service if OCR accuracy drops
+  const maxAttempts = 5;
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    log(`[Projects.co.id] Bidding attempt ${attempt}/${maxAttempts}...`);
+
+    // Ensure bid amount is populated
+    if (amountInput) {
+      const currentVal = await page.$eval('#bid__amount', el => el.value).catch(() => '');
+      if (currentVal !== finalBidAmount) {
+        await amountInput.click({ clickCount: 3 });
+        await amountInput.fill(finalBidAmount);
+      }
+    }
+
+    // Ensure Summernote proposal is populated
+    await page.evaluate((text) => {
+      const wrappedHtml = `<div>${text.replace(/\n/g, '<br>')}</div>`;
+      if (window.jQuery) {
+        if (typeof window.jQuery('#bid__message').code === 'function') {
+          window.jQuery('#bid__message').code(wrappedHtml);
+        } else if (typeof window.jQuery('#bid__message').summernote === 'function') {
+          window.jQuery('#bid__message').summernote('code', wrappedHtml);
+        }
+      }
+      const rawTextarea = document.querySelector('#bid__message');
+      if (rawTextarea) rawTextarea.value = wrappedHtml;
+    }, cleanCoverLetter);
+
+    // Solve Captcha via Vision AI
+    const capImg = await page.$('#captcha, img[src*="captcha"]');
+    if (capImg) {
+      let clueText = await page.$eval('#captcha_text', el => el.innerText.trim()).catch(() => '');
+
+      // Refresh captcha on retry or if clue is empty to ensure synced image and prompt
+      if (!clueText || attempt > 1) {
+        const refreshBtn = await page.$('#captcha_refresh');
+        if (refreshBtn) {
+          await refreshBtn.click().catch(() => {});
+          await page.waitForTimeout(1000);
+        }
+        await page.waitForFunction(() => {
+          const el = document.querySelector('#captcha_text');
+          return el && el.innerText.trim().length > 0;
+        }, { timeout: 6000 }).catch(() => {});
+        clueText = await page.$eval('#captcha_text', el => el.innerText.trim()).catch(() => '');
+      }
+
+      log(`[Projects.co.id] Captcha image detected (attempt ${attempt}/${maxAttempts}). Site clue: "${clueText}". Capturing screenshot...`);
+      await page.waitForTimeout(800);
+
+      const screenshotBuf = await capImg.screenshot();
+      const base64 = screenshotBuf.toString('base64');
+
+      const cluePrompt = clueText
+        ? `Ini adalah gambar captcha Projects.co.id. Petunjuk: "Tulis nama ${clueText} ini". Cari kata di gambar yang sesuai petunjuk tersebut. Balas HANYA 1 kata atau nama tersebut secara persis tanpa penjelasan atau tanda baca.`
+        : 'Transkripsi kata atau teks pada gambar captcha ini. Balas HANYA teks tersebut tanpa penjelasan.';
+
+      const solvedCaptcha = await solveCaptchaWithVision(base64, cluePrompt);
+      let cleaned = solvedCaptcha.replace(/[^a-zA-Z0-9 ]/g, '').trim().toLowerCase();
+      cleaned = cleaned.replace(/^(jawabannya|jawaban|the answer is|answer is|kata)\s*[:=]?\s*/i, '').trim();
+
+      log(`[Projects.co.id] Captcha solved by AI (attempt ${attempt}/${maxAttempts}): "${cleaned}"`);
+      const capInput = await page.$('#bid__captcha');
+      if (capInput) {
+        await capInput.click({ clickCount: 3 });
+        await capInput.fill(cleaned);
+        await capInput.dispatchEvent('change');
+      }
+    }
+
+    const submitBtn = await page.$('#place_new_bid');
+    if (!submitBtn) throw new Error('Submit button #place_new_bid not found');
+
+    log(`[Projects.co.id] Submitting proposal via #place_new_bid (attempt ${attempt}/${maxAttempts})...`);
     await Promise.all([
       page.waitForNavigation({ waitUntil: 'networkidle', timeout: 25000 }).catch(() => {}),
       submitBtn.click()
     ]);
-    
-    await page.waitForTimeout(5000);
+    await page.waitForTimeout(4000);
 
     const postSubmitUrl = page.url();
     const postSubmitTitle = await page.title();
     log(`[Projects.co.id] Post-submit URL: ${postSubmitUrl} | Title: ${postSubmitTitle}`);
 
-    if (postSubmitUrl.includes('bid_placed') || postSubmitTitle.toLowerCase().includes('bid placed') || postSubmitUrl.includes('user/my_bids') || postSubmitUrl.includes('/view/')) {
+    if (
+      postSubmitUrl.includes('bid_placed') ||
+      postSubmitTitle.toLowerCase().includes('bid placed') ||
+      postSubmitUrl.includes('user/my_bids') ||
+      (postSubmitUrl.includes('/view/') && !postSubmitUrl.includes('/place_new_bid/'))
+    ) {
       log(`[Projects.co.id] SUCCESS: Bid confirmed placed on Projects.co.id!`);
-    } else {
-      const fieldErrors = await page.$$eval('.has-error .help-block, .error-message', els => 
-        els.map(e => e.innerText.trim()).filter(t => t.length > 0)
-      );
-      
-      if (fieldErrors.length > 0) {
-        throw new Error(`Projects.co.id validation error: ${fieldErrors.join(', ')}`);
-      }
+      return { success: true, bidAmount: finalBidAmount, message: 'Bid submitted successfully to Projects.co.id' };
     }
+
+    const fieldErrors = await page.$$eval('.has-error .help-block, .error-message, .alert-danger', els =>
+      els.map(e => e.innerText.trim()).filter(t => t.length > 0)
+    );
+
+    const errorMsg = fieldErrors.join(', ');
+    const isCaptchaError = /captcha/i.test(errorMsg);
+
+    if (isCaptchaError) {
+      log(`[Projects.co.id] Captcha error on attempt ${attempt}/${maxAttempts}: "${errorMsg}"`);
+      if (attempt === maxAttempts) {
+        throw new Error(`Projects.co.id validation error after ${maxAttempts} attempts: ${errorMsg}`);
+      }
+      await page.waitForTimeout(2000);
+      continue;
+    }
+
+    if (fieldErrors.length > 0) {
+      throw new Error(`Projects.co.id validation error: ${errorMsg}`);
+    }
+
+    if (!page.url().includes('/place_new_bid/')) {
+      log(`[Projects.co.id] Navigated away from form. Bid likely placed.`);
+      return { success: true, bidAmount: finalBidAmount, message: 'Bid submitted successfully to Projects.co.id' };
+    }
+
+    if (attempt === maxAttempts) {
+      throw new Error(`Projects.co.id bidding did not complete after ${maxAttempts} attempts.`);
+    }
+
+    log(`[Projects.co.id] Form still displayed without confirmation. Retrying (attempt ${attempt + 1}/${maxAttempts})...`);
+    await page.waitForTimeout(2000);
   }
 
   return { success: true, bidAmount: finalBidAmount, message: 'Bid submitted successfully to Projects.co.id' };
+
 }
 
 /**
